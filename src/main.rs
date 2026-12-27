@@ -300,6 +300,93 @@ fn tree_scale(commit: i32) -> f32 {
     0.5 + (commit as f32 + 1.0).ln() / 1001.0_f32.ln() * 2.5
 }
 
+/// Lays trees out largest-first. The first (biggest) tree seeds the forest near
+/// the middle; every later tree is packed against the trees already placed and
+/// kept as close to that seed as possible, so the result grows as one wood
+/// instead of scattered dots.
+fn place_trees(
+    sorted: &[&Repo],
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Vec<(f32, f32, String)> {
+    let base_half = TILE_SIZE_L as f32 / 2.0;
+    let mut rng = rand::rng();
+    let mut placed: Vec<(f32, f32, f32)> = Vec::new(); // x, y, half-size
+    let mut result = Vec::new();
+
+    for repo in sorted {
+        let half = base_half * tree_scale(repo.commit);
+
+        // a spot is valid only if the whole sprite stays on screen and does not
+        // touch any tree that is already placed
+        let fits = |x: f32, y: f32| {
+            x - half >= min_x
+                && x + half <= max_x
+                && y - half >= min_y
+                && y + half <= max_y
+                && !placed.iter().any(|&(px, py, ph)| {
+                    (x - px).abs() < half + ph && (y - py).abs() < half + ph
+                })
+        };
+
+        if placed.is_empty() {
+            // seed: somewhere near the middle, not dead centre
+            let span_x = (max_x - min_x) * 0.12;
+            let span_y = (max_y - min_y) * 0.12;
+            let x = (rng.random_range(-span_x..span_x)).clamp(min_x + half, max_x - half);
+            let y = (rng.random_range(-span_y..span_y)).clamp(min_y + half, max_y - half);
+            placed.push((x, y, half));
+            result.push((x, y, repo.name.clone()));
+            continue;
+        }
+
+        // the seed is the biggest tree put down first; it is the heart of the wood
+        let seed = (placed[0].0, placed[0].1);
+
+        // Sample many spots that touch some tree already placed, then keep the
+        // one closest to the seed. That fills the wood outward from its heart
+        // instead of growing a tail off whichever tree was placed last.
+        let mut best: Option<(f32, f32, f32)> = None; // x, y, score
+        for _ in 0..800 {
+            let &(px, py, ph) = &placed[rng.random_range(0..placed.len())];
+            let radius = ph + half + 1.0 + rng.random_range(0.0..10.0);
+            let theta = rng.random_range(0.0..std::f32::consts::TAU);
+            let (x, y) = (px + theta.cos() * radius, py + theta.sin() * radius);
+            if !fits(x, y) {
+                continue;
+            }
+            // small jitter keeps the layout from becoming perfectly symmetric
+            let score = (x - seed.0).hypot(y - seed.1) + rng.random_range(0.0..12.0);
+            if best.map_or(true, |(_, _, b)| score < b) {
+                best = Some((x, y, score));
+            }
+        }
+        let mut pos = best.map(|(x, y, _)| (x, y));
+
+        // last resort: any free spot anywhere on screen
+        if pos.is_none() {
+            for _ in 0..500 {
+                let x = rng.random_range(min_x + half..max_x - half);
+                let y = rng.random_range(min_y + half..max_y - half);
+                if fits(x, y) {
+                    pos = Some((x, y));
+                    break;
+                }
+            }
+        }
+
+        // skip only a tree that genuinely cannot fit
+        if let Some((x, y)) = pos {
+            placed.push((x, y, half));
+            result.push((x, y, repo.name.clone()));
+        }
+    }
+
+    result
+}
+
 fn draw_forest(
     commands: &mut Commands,
     assets: &TreeAssets,
@@ -369,29 +456,8 @@ fn draw_forest(
     let max_y = (wh / 2.0) - margin - 60.0;
 
     // one-time placement
-    let base_half = TILE_SIZE_L as f32 / 2.0;
     if placements.0.is_empty() {
-        let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
-        for repo in &sorted {
-            let scale = tree_scale(repo.commit);
-            let half = base_half * scale;
-            let mut rng = rand::rng();
-            let mut pos = None;
-            for _ in 0..20 {
-                let x = rng.random_range(min_x + half..max_x - half);
-                let y = rng.random_range(min_y + half..max_y - half);
-                let overlapping = placed.iter().any(|(px, py, pw, _ph)| {
-                    (x - px).abs() < (half + pw) && (y - py).abs() < (half + half)
-                });
-                if !overlapping {
-                    pos = Some((x, y));
-                    break;
-                }
-            }
-            let (x, y) = pos.unwrap_or((0.0, 0.0));
-            placed.push((x, y, half, half));
-            placements.0.push((x, y, repo.name.clone()));
-        }
+        placements.0 = place_trees(&sorted, min_x, max_x, min_y, max_y);
     }
 
     // spawn trees with current date's commit counts
@@ -623,3 +689,5 @@ fn escape_quit(
         }
     }
 }
+
+
